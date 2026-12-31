@@ -219,8 +219,8 @@ jobs:
           KEYSTORE="${RUNNER_TEMP}/monthlymoney-release.jks"
           if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ] && [ -n "${ANDROID_KEYSTORE_PASSWORD:-}" ]; then
             echo "Using persistent Android release keystore from GitHub Secrets"
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE"
-            KS_PASS="$ANDROID_KEYSTORE_PASSWORD"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$KEYSTORE"
+            KS_PASS=$(printf '%s' "$ANDROID_KEYSTORE_PASSWORD" | tr -d '\r\n')
           else
             echo "Generating fallback release keystore"
             KS_PASS="MonthlymoneyRelease2026"
