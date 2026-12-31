@@ -1,0 +1,219 @@
+name: Build & Release Monthlymoney (Android + Windows)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release 版本号（如 v1.0.0）'
+        required: true
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+env:
+  TAURI_CLI_TAG: tauri-cli-v2.13.1
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux Host Dependencies for Tauri
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            zip
+
+      - name: Setup Rust & Android Targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK & NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install NDK, Build-Tools & Prebuilt Tauri CLI
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264"
+          NDK_PATH="${ANDROID_HOME}/ndk/26.3.11579264"
+          echo "NDK_HOME=${NDK_PATH}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=${NDK_PATH}" >> "$GITHUB_ENV"
+          echo "${NDK_PATH}/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_PATH"
+          mkdir -p "$HOME/.cargo/bin"
+          curl -fsSL "https://github.com/tauri-apps/tauri/releases/download/${TAURI_CLI_TAG}/cargo-tauri-x86_64-unknown-linux-gnu.tgz" \
+            | tar -xz -C "$HOME/.cargo/bin"
+          cargo tauri --version
+
+      - name: Initialize Android Project, Apply Launcher Icons & Build Signed Release APK
+        env:
+          TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag || github.ref_name }}
+        run: |
+          cargo tauri android init --ci
+          RES_DIR="src-tauri/gen/android/app/src/main/res"
+          for dir in mipmap-mdpi mipmap-hdpi mipmap-xhdpi mipmap-xxhdpi mipmap-xxxhdpi; do
+            mkdir -p "$RES_DIR/$dir"
+            rm -f "$RES_DIR/$dir"/ic_launcher*.webp
+            cp "android-icons/$dir/ic_launcher.png" "$RES_DIR/$dir/ic_launcher.png"
+            cp "android-icons/$dir/ic_launcher_round.png" "$RES_DIR/$dir/ic_launcher_round.png"
+            cp "android-icons/$dir/ic_launcher_foreground.png" "$RES_DIR/$dir/ic_launcher_foreground.png"
+          done
+
+          mkdir -p "$RES_DIR/mipmap-anydpi-v26"
+          for xml in ic_launcher.xml ic_launcher_round.xml; do
+            cat > "$RES_DIR/mipmap-anydpi-v26/$xml" <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background>
+                  <shape android:shape="rectangle">
+                      <solid android:color="#1D2C43"/>
+                  </shape>
+              </background>
+              <foreground>
+                  <inset android:drawable="@mipmap/ic_launcher_foreground" android:inset="16.67%"/>
+              </foreground>
+          </adaptive-icon>
+          EOF
+          done
+          sed -i 's/^          //' "$RES_DIR/mipmap-anydpi-v26/ic_launcher.xml" "$RES_DIR/mipmap-anydpi-v26/ic_launcher_round.xml"
+
+          cargo tauri android build --apk
+
+          UNSIGNED_APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*-release-unsigned.apk" | head -n 1)
+          if [ -z "$UNSIGNED_APK" ]; then
+            echo "No unsigned release APK found; checking all APKs..."
+            find src-tauri/gen/android/app/build/outputs/apk -name "*.apk"
+            exit 1
+          fi
+
+          mkdir -p release-apk
+          KEYSTORE="${RUNNER_TEMP}/monthlymoney-release.jks"
+          KS_PASS="MonthlymoneyRelease2026"
+          keytool -genkeypair -v \
+            -keystore "$KEYSTORE" \
+            -storepass "$KS_PASS" \
+            -keypass "$KS_PASS" \
+            -alias monthlymoney \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Monthlymoney, OU=App, O=Monthlymoney, L=Shanghai, S=Shanghai, C=CN"
+
+          BUILD_TOOLS_DIR="${ANDROID_HOME}/build-tools/34.0.0"
+          ALIGNED_APK="${RUNNER_TEMP}/monthlymoney-aligned.apk"
+          SIGNED_APK="release-apk/Monthlymoney_${TAG_NAME}_android_universal.apk"
+          "$BUILD_TOOLS_DIR/zipalign" -v -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+          "$BUILD_TOOLS_DIR/apksigner" sign \
+            --ks "$KEYSTORE" \
+            --ks-pass "pass:${KS_PASS}" \
+            --key-pass "pass:${KS_PASS}" \
+            --out "$SIGNED_APK" \
+            "$ALIGNED_APK"
+          "$BUILD_TOOLS_DIR/apksigner" verify --verbose "$SIGNED_APK"
+          ls -lh release-apk/
+
+      - name: Upload Android APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: release-apk/*.apk
+          if-no-files-found: error
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Prebuilt Tauri CLI
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $zip = "$env:RUNNER_TEMP\cargo-tauri.zip"
+          Invoke-WebRequest -Uri "https://github.com/tauri-apps/tauri/releases/download/$env:TAURI_CLI_TAG/cargo-tauri-x86_64-pc-windows-msvc.zip" -OutFile $zip
+          Expand-Archive -Force -Path $zip -DestinationPath "$env:USERPROFILE\.cargo\bin"
+          cargo tauri --version
+
+      - name: Test Workspace & Build Windows Desktop Bundle
+        env:
+          TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag || github.ref_name }}
+        shell: pwsh
+        run: |
+          cargo test --workspace
+          cargo tauri build
+          New-Item -ItemType Directory -Force release-windows | Out-Null
+          Get-ChildItem -Recurse target\release\bundle -Include *.exe,*.msi | ForEach-Object {
+            Copy-Item -Force $_.FullName (Join-Path release-windows $_.Name)
+          }
+          if (Test-Path target\release\Monthlymoney.exe) {
+            Copy-Item -Force target\release\Monthlymoney.exe "release-windows\Monthlymoney_${env:TAG_NAME}_windows_x64_portable.exe"
+          }
+          Get-ChildItem release-windows | Format-Table Name,Length -AutoSize
+
+      - name: Upload Windows Installer Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-bundle
+          path: release-windows/*
+          if-no-files-found: error
+
+  publish-release:
+    needs: [build-android, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download All Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+
+      - name: Verify Downloaded Release Assets
+        run: |
+          ls -lhR dist/
+          test -n "$(find dist/android-apk -name '*.apk')"
+          test -n "$(find dist/windows-bundle -name '*.exe')"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag || github.ref_name }}
+          name: "新月理财 (Monthlymoney) ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag || github.ref_name }}"
+          body: |
+            ## 新月理财 · Monthlymoney（Rust Core + Tauri 2 多端正式版）
+
+            ### 核心特性
+            - **100% 离线可用前端**：Tailwind CSS、Chart.js、Lucide Icons、SheetJS (XLSX/CSV) 与 Inter 字体全量内置打包，完全断网下图表、图标与账单导入正常运作
+            - **Rust SQLite 原生存储引擎（`monthlymoney.sqlite3`）**：多账本、手动/自动本地备份快照、外观主题、Agent 配置与报告按期点评全量持久化于本地 SQLite，突破浏览器 5MB 限制并无缝兼容旧数据
+            - **真实局域网 HTTPS MCP 服务端**：基于 `rcgen` 自签名 TLS + `sha256//...` SPKI 公钥指纹锁定 + `rustls` + `axum` + Bearer Token + 六位配对码确认，支持远程读取账本与提交记账/余额校准/报告点评提案，并联动「默认自动批准」与单批条数上限
+
+            ### 安装包说明
+            - **Android APK（`*_android_universal.apk`）**：已签名通用安装包（支持 arm64-v8a / armeabi-v7a / x86_64），下载后直接在安卓手机安装即可
+            - **Windows 安装包（`*-setup.exe` / `*.msi` / `*_portable.exe`）**：Windows x64 原生桌面安装包与便携版可执行程序
+          files: |
+            dist/android-apk/*.apk
+            dist/windows-bundle/*
