@@ -1,6 +1,6 @@
 [package]
 name = "monthlymoney"
-version = "1.0.0"
+version = "1.0.1"
 description = "新月理财 (Monthlymoney) — 跨平台本地优先个人财富经营软件"
 authors = ["Monthlymoney"]
 edition = "2021"

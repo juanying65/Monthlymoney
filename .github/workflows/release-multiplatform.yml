@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release 版本号（如 v1.0.0）'
+        description: 'Release 版本号（如 v1.0.1）'
         required: true
-        default: 'v1.0.0'
+        default: 'v1.0.1'
 
 permissions:
   contents: write
@@ -81,11 +81,14 @@ jobs:
             | tar -xz -C "$HOME/.cargo/bin"
           cargo tauri --version
 
-      - name: Initialize Android Project, Apply Launcher Icons & Build Signed Release APK
+      - name: Initialize Android Project, Patch Safe-Area Insets & Build Signed Release APK
         env:
           TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag || github.ref_name }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
         run: |
           cargo tauri android init --ci
+
           RES_DIR="src-tauri/gen/android/app/src/main/res"
           for dir in mipmap-mdpi mipmap-hdpi mipmap-xhdpi mipmap-xxhdpi mipmap-xxxhdpi; do
             mkdir -p "$RES_DIR/$dir"
@@ -98,6 +101,7 @@ jobs:
           mkdir -p "$RES_DIR/mipmap-anydpi-v26"
           python3 - <<'PY'
           from pathlib import Path
+
           xml = """<?xml version="1.0" encoding="utf-8"?>
           <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
               <background>
@@ -110,10 +114,96 @@ jobs:
               </foreground>
           </adaptive-icon>
           """
-          clean = "\n".join(line[10:] if line.startswith("          ") else line for line in xml.splitlines()) + "\n"
+          clean_xml = "\n".join(line[10:] if line.startswith("          ") else line for line in xml.splitlines()) + "\n"
           base = Path("src-tauri/gen/android/app/src/main/res/mipmap-anydpi-v26")
           for name in ("ic_launcher.xml", "ic_launcher_round.xml"):
-              (base / name).write_text(clean, encoding="utf-8")
+              (base / name).write_text(clean_xml, encoding="utf-8")
+
+          # Patch MainActivity.kt:
+          # 1. Apply WindowInsetsCompat (status bar + camera cutout + navigation bar + IME keyboard) padding
+          #    directly to android.R.id.content so top header (☰ button) and bottom tab bar are NEVER covered.
+          # 2. Lock WebView textZoom = 100 so OEM system font scaling does not distort UI proportions.
+          # 3. Sync status/navigation bar background & icon contrast with Light/Dark theme switches.
+          main_files = list(Path("src-tauri/gen/android/app/src/main").rglob("MainActivity.kt"))
+          assert main_files, "MainActivity.kt not found after cargo tauri android init"
+          main_kt = """package com.monthlymoney.app
+
+          import android.annotation.SuppressLint
+          import android.content.res.Configuration
+          import android.graphics.Color
+          import android.os.Bundle
+          import android.view.View
+          import android.webkit.JavascriptInterface
+          import android.webkit.WebView
+          import androidx.activity.enableEdgeToEdge
+          import androidx.core.view.ViewCompat
+          import androidx.core.view.WindowCompat
+          import androidx.core.view.WindowInsetsCompat
+
+          class MainActivity : TauriActivity() {
+            private fun applyBarAppearance(isDark: Boolean) {
+              val bg = if (isDark) Color.parseColor("#0F172A") else Color.WHITE
+              val contentView: View? = findViewById(android.R.id.content)
+              contentView?.setBackgroundColor(bg)
+              window.decorView.setBackgroundColor(bg)
+              WindowCompat.getInsetsController(window, window.decorView).apply {
+                isAppearanceLightStatusBars = !isDark
+                isAppearanceLightNavigationBars = !isDark
+              }
+            }
+
+            override fun onCreate(savedInstanceState: Bundle?) {
+              enableEdgeToEdge()
+              super.onCreate(savedInstanceState)
+
+              val isNight = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+                Configuration.UI_MODE_NIGHT_YES
+              applyBarAppearance(isNight)
+
+              val contentView: View = findViewById(android.R.id.content)
+              ViewCompat.setOnApplyWindowInsetsListener(contentView) { view, windowInsets ->
+                val insets = windowInsets.getInsets(
+                  WindowInsetsCompat.Type.systemBars() or
+                    WindowInsetsCompat.Type.displayCutout() or
+                    WindowInsetsCompat.Type.ime()
+                )
+                view.setPadding(insets.left, insets.top, insets.right, insets.bottom)
+                WindowInsetsCompat.CONSUMED
+              }
+              ViewCompat.requestApplyInsets(contentView)
+            }
+
+            @SuppressLint("JavascriptInterface")
+            override fun onWebViewCreate(webView: WebView) {
+              super.onWebViewCreate(webView)
+              webView.settings.textZoom = 100
+              webView.addJavascriptInterface(AndroidUiBridge(), "__MM_ANDROID__")
+              val contentView: View? = findViewById(android.R.id.content)
+              if (contentView != null) {
+                ViewCompat.requestApplyInsets(contentView)
+              }
+            }
+
+            inner class AndroidUiBridge {
+              @JavascriptInterface
+              fun setDarkTheme(dark: Boolean) {
+                runOnUiThread { applyBarAppearance(dark) }
+              }
+            }
+          }
+          """
+          clean_kt = "\n".join(line[10:] if line.startswith("          ") else line for line in main_kt.splitlines()) + "\n"
+          main_files[0].write_text(clean_kt, encoding="utf-8")
+          print("Patched MainActivity.kt:", main_files[0])
+
+          pro_file = Path("src-tauri/gen/android/app/proguard-rules.pro")
+          existing_pro = pro_file.read_text(encoding="utf-8") if pro_file.exists() else ""
+          pro_file.write_text(
+              existing_pro
+              + "\n-keep class com.monthlymoney.app.MainActivity$* { *; }\n"
+              + "-keepclassmembers class * {\n    @android.webkit.JavascriptInterface <methods>;\n}\n",
+              encoding="utf-8",
+          )
           PY
 
           cargo tauri android build --apk
@@ -127,14 +217,22 @@ jobs:
 
           mkdir -p release-apk
           KEYSTORE="${RUNNER_TEMP}/monthlymoney-release.jks"
-          KS_PASS="MonthlymoneyRelease2026"
-          keytool -genkeypair -v \
-            -keystore "$KEYSTORE" \
-            -storepass "$KS_PASS" \
-            -keypass "$KS_PASS" \
-            -alias monthlymoney \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -dname "CN=Monthlymoney, OU=App, O=Monthlymoney, L=Shanghai, S=Shanghai, C=CN"
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ] && [ -n "${ANDROID_KEYSTORE_PASSWORD:-}" ]; then
+            echo "Using persistent Android release keystore from GitHub Secrets"
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE"
+            KS_PASS="$ANDROID_KEYSTORE_PASSWORD"
+          else
+            echo "Generating fallback release keystore"
+            KS_PASS="MonthlymoneyRelease2026"
+            keytool -genkeypair -v \
+              -storetype PKCS12 \
+              -keystore "$KEYSTORE" \
+              -storepass "$KS_PASS" \
+              -keypass "$KS_PASS" \
+              -alias monthlymoney \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Monthlymoney, OU=App, O=Monthlymoney, L=Shanghai, S=Shanghai, C=CN"
+          fi
 
           BUILD_TOOLS_DIR=$(ls -d "${ANDROID_HOME}/build-tools/"* | sort -V | tail -n 1)
           ALIGNED_APK="${RUNNER_TEMP}/monthlymoney-aligned.apk"
@@ -225,7 +323,8 @@ jobs:
           body: |
             ## 新月理财 · Monthlymoney（Rust Core + Tauri 2 多端正式版）
 
-            ### 核心特性
+            ### 核心更新与特性
+            - **Android 全面屏 / 挖孔状态栏 / 底部手势条原生避让 & 移动端比例优化**：`MainActivity` 原生处理 `WindowInsetsCompat`（`systemBars` + `displayCutout` + `ime`）并锁定 `textZoom = 100%`，顶部导航栏与左上角 `☰` 设置菜单永久置顶可见，卡片与环形图比例适配手机屏幕
             - **100% 离线可用前端**：Tailwind CSS、Chart.js、Lucide Icons、SheetJS (XLSX/CSV) 与 Inter 字体全量内置打包，完全断网下图表、图标与账单导入正常运作
             - **Rust SQLite 原生存储引擎（`monthlymoney.sqlite3`）**：多账本、手动/自动本地备份快照、外观主题、Agent 配置与报告按期点评全量持久化于本地 SQLite，突破浏览器 5MB 限制并无缝兼容旧数据
             - **真实局域网 HTTPS MCP 服务端**：基于 `rcgen` 自签名 TLS + `sha256//...` SPKI 公钥指纹锁定 + `rustls` + `axum` + Bearer Token + 六位配对码确认，支持远程读取账本与提交记账/余额校准/报告点评提案，并联动「默认自动批准」与单批条数上限

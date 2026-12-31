@@ -1,6 +1,6 @@
 [package]
 name = "monthlymoney-core"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "Core SQLite ledger engine and LAN HTTPS MCP server for 新月理财 (Monthlymoney)"
 
